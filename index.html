@@ -4721,10 +4721,8 @@
       if (!teks) return "-";
       const safe = escapeHtmlText(teks).trim();
       return safe
-        // Otomatis turun baris sebelum angka berurut (contoh: " 1. ", " 2. ")
         .replace(/([.;:!?])\s+(\d+\.)\s+/g, "$1\n$2 ")
         .replace(/\s+(\d+\.)\s+/g, "\n$1 ")
-        // Otomatis turun baris sebelum abjad berurut (contoh: " a. ", " b. ")
         .replace(/([.;:!?])\s+([a-zA-Z]\.)\s+/g, "$1\n$2 ")
         .replace(/\s+([a-zA-Z]\.)\s+/g, "\n$1 ");
     }
@@ -4992,88 +4990,91 @@
       onSnapshot
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-    // Sesuaikan firebaseConfig di bawah ini dengan konfigurasi project Firebase Anda ("absensi apk")
-    // yang dapat dilihat pada Project Overview -> Project settings -> Your apps -> Web app.
     const firebaseConfig = window.FIREBASE_CONFIG || {
       apiKey: "AIzaSyAQiXKWQPH35Gn4Xyawpq4-Ua-ax5INdEE",
       authDomain: "absensi-apk-6b52a.firebaseapp.com",
       projectId: "absensi-apk-6b52a",
-      storageBucket: "absensi-apk-6b52a.firebasestorage.app",
-      messagingSenderId: "589470159498",
-      appId: "1:589470159498:web:e2404a6d323ad801e19373"
+      storageBucket: "absensi-apk-6b52a.appspot.com",
+      messagingSenderId: "84387989347",
+      appId: "1:84387989347:web:8813fd5c9e15f4ca042442"
     };
 
-    const FIRESTORE_COLLECTION = "medcase_data";
-    const FIRESTORE_DOC_ID = "rsud_kep_seribu_state";
-
-    let db = null;
-    let stateDocRef = null;
-    let isApplyingRemoteState = false;
-    let syncDebounceTimer = null;
-
-    function setSyncBadge(statusText, stateClass = "") {
-      const el = document.getElementById("firestoreSyncBadge");
-      if (!el) return;
-      el.textContent = statusText;
-      el.className = "firestore-sync-bar" + (stateClass ? ` ${stateClass}` : "");
+    const badgeEl = document.getElementById("firestoreSyncBadge");
+    function setSyncBadge(mode, text) {
+      if (!badgeEl) return;
+      badgeEl.className = "firestore-sync-bar " + (mode || "");
+      badgeEl.textContent = text;
     }
 
-    function isConfigPlaceholder() {
-      return (
-        !firebaseConfig.apiKey ||
-        firebaseConfig.apiKey.startsWith("ISI_") ||
-        !firebaseConfig.projectId
-      );
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const stateDocRef = doc(db, "medcase_data", "state");
+
+    let isApplyingRemoteSnapshot = false;
+    let lastSyncedPayloadJson = "";
+    let firestoreSaveTimer = null;
+
+    function normalizeComparablePayload(stateObj) {
+      return {
+        selectedId: typeof stateObj?.selectedId === "string" ? stateObj.selectedId : "",
+        tariffMultiplier: typeof stateObj?.tariffMultiplier === "string" ? stateObj.tariffMultiplier : "",
+        customTariffs: stateObj?.customTariffs && typeof stateObj.customTariffs === "object" ? stateObj.customTariffs : {},
+        codeOverrides: stateObj?.codeOverrides && typeof stateObj.codeOverrides === "object" ? stateObj.codeOverrides : {},
+        formValues: stateObj?.formValues && typeof stateObj.formValues === "object" ? stateObj.formValues : {},
+        lastSavedAt: stateObj?.lastSavedAt || null
+      };
     }
 
-    function mergeRemoteState(remoteData) {
+    function resetDiagnosesToDefault() {
+      (window.DIAGNOSES || []).forEach((d) => {
+        const meta = window.DEFAULT_DIAG_META?.[d.id];
+        if (meta) {
+          d.name = meta.name;
+          d.icd10 = meta.icd10;
+          d.note = meta.note;
+        }
+        if (window.ECLAIM_TARIFF_MAP && Object.prototype.hasOwnProperty.call(window.ECLAIM_TARIFF_MAP, d.id)) {
+          d.claim = window.ECLAIM_TARIFF_MAP[d.id];
+        }
+      });
+    }
+
+    function applyCloudState(remoteData) {
       if (!remoteData || typeof remoteData !== "object") return;
-      isApplyingRemoteState = true;
+      const clean = normalizeComparablePayload(remoteData);
+      const serialized = JSON.stringify(clean);
+      if (serialized === lastSyncedPayloadJson) return;
+      lastSyncedPayloadJson = serialized;
+
+      isApplyingRemoteSnapshot = true;
       try {
-        const nextState = {
-          selectedId: typeof remoteData.selectedId === "string" ? remoteData.selectedId : (window.savedState?.selectedId || ""),
-          tariffMultiplier: typeof remoteData.tariffMultiplier === "string" ? remoteData.tariffMultiplier : (window.savedState?.tariffMultiplier || ""),
-          customTariffs: remoteData.customTariffs && typeof remoteData.customTariffs === "object" ? remoteData.customTariffs : {},
-          codeOverrides: remoteData.codeOverrides && typeof remoteData.codeOverrides === "object" ? remoteData.codeOverrides : {},
-          formValues: remoteData.formValues && typeof remoteData.formValues === "object" ? remoteData.formValues : {},
-          lastSavedAt: remoteData.lastSavedAt || new Date().toLocaleString("id-ID")
-        };
-        if (remoteData.pneumoniaCodeOverride) {
-          nextState.pneumoniaCodeOverride = remoteData.pneumoniaCodeOverride;
-        }
+        window.savedState.selectedId = clean.selectedId;
+        window.savedState.tariffMultiplier = clean.tariffMultiplier;
+        window.savedState.customTariffs = clean.customTariffs;
+        window.savedState.codeOverrides = clean.codeOverrides;
+        window.savedState.formValues = clean.formValues;
+        window.savedState.lastSavedAt = clean.lastSavedAt;
 
-        window.savedState = nextState;
         try {
-          localStorage.setItem(window.STORAGE_KEY, JSON.stringify(nextState));
-        } catch (_) {}
+          localStorage.setItem(window.STORAGE_KEY, JSON.stringify(window.savedState));
+        } catch {}
 
-        // Kembalikan nilai default terlebih dahulu sebelum menerapkan override jarak jauh
-        if (Array.isArray(window.DIAGNOSES) && window.DEFAULT_DIAG_META && window.ECLAIM_TARIFF_MAP) {
-          window.DIAGNOSES.forEach((d) => {
-            const meta = window.DEFAULT_DIAG_META[d.id];
-            if (meta) {
-              d.name = meta.name;
-              d.icd10 = meta.icd10;
-              d.note = meta.note;
-            }
-            if (Object.prototype.hasOwnProperty.call(window.ECLAIM_TARIFF_MAP, d.id)) {
-              d.claim = window.ECLAIM_TARIFF_MAP[d.id];
-            }
-          });
-        }
-
+        resetDiagnosesToDefault();
         if (typeof window.applySavedOverridesToDiagnoses === "function") {
           window.applySavedOverridesToDiagnoses();
         }
 
         const classSel = document.getElementById("eclaimClassSelect");
         if (classSel) {
-          if (nextState.tariffMultiplier && [...classSel.options].some((o) => o.value === nextState.tariffMultiplier)) {
-            classSel.value = nextState.tariffMultiplier;
+          if (clean.tariffMultiplier && [...classSel.options].some((o) => o.value === clean.tariffMultiplier)) {
+            classSel.value = clean.tariffMultiplier;
           } else {
             classSel.value = "";
           }
         }
+
+        const existsInList = (window.DIAGNOSES || []).some((d) => d.id === clean.selectedId);
+        window.selectedId = existsInList ? clean.selectedId : "";
 
         if (typeof window.syncDiagnosisSelector === "function") {
           window.syncDiagnosisSelector();
@@ -5081,137 +5082,102 @@
         if (typeof window.renderDetail === "function") {
           window.renderDetail();
         }
+        setSyncBadge("synced", `🔥 Firestore (medcase_data/state): Tersinkron${clean.lastSavedAt ? ` (${clean.lastSavedAt})` : ""}`);
       } finally {
-        isApplyingRemoteState = false;
+        isApplyingRemoteSnapshot = false;
       }
     }
 
-    async function pushStateToFirestore(statePayload) {
-      if (!stateDocRef || isApplyingRemoteState) return;
+    async function pushCurrentStateToFirestore(showFeedback = false) {
+      if (isApplyingRemoteSnapshot) return;
+      const payload = {
+        ...normalizeComparablePayload(window.savedState),
+        updatedAt: new Date().toISOString()
+      };
+      const comparableJson = JSON.stringify(normalizeComparablePayload(payload));
+      lastSyncedPayloadJson = comparableJson;
+
       try {
-        await setDoc(
-          stateDocRef,
-          {
-            selectedId: statePayload.selectedId || "",
-            tariffMultiplier: statePayload.tariffMultiplier || "",
-            customTariffs: statePayload.customTariffs || {},
-            codeOverrides: statePayload.codeOverrides || {},
-            formValues: statePayload.formValues || {},
-            pneumoniaCodeOverride: statePayload.pneumoniaCodeOverride || null,
-            lastSavedAt: statePayload.lastSavedAt || new Date().toLocaleString("id-ID"),
-            updatedAtClient: new Date().toISOString()
-          },
-          { merge: true }
-        );
-        setSyncBadge(
-          `🔥 Firestore (${FIRESTORE_COLLECTION}): Tersinkron (${statePayload.lastSavedAt || "baru saja"})`,
-          "synced"
-        );
+        setSyncBadge("", "🔥 Firestore (medcase_data/state): Menyimpan...");
+        await setDoc(stateDocRef, payload, { merge: false });
+        setSyncBadge("synced", `🔥 Firestore (medcase_data/state): Tersimpan${payload.lastSavedAt ? ` (${payload.lastSavedAt})` : ""}`);
+        if (showFeedback) {
+          window.roleFeedbackMsg = `Data berhasil disimpan ke Firestore (medcase_data/state)${payload.lastSavedAt ? ` (${payload.lastSavedAt})` : ""}.`;
+          if (typeof window.updateRoleFeedback === "function") {
+            window.updateRoleFeedback();
+          }
+        }
       } catch (err) {
-        console.error("Gagal menyimpan ke Firestore:", err);
-        setSyncBadge(
-          `🔥 Firestore (${FIRESTORE_COLLECTION}): Gagal simpan (${err.code || "cek rules/config"})`,
-          "offline"
-        );
+        console.warn("Firestore setDoc gagal, tetap tersimpan di localStorage:", err);
+        setSyncBadge("offline", "🔥 Firestore (medcase_data/state): Mode Lokal (Offline / Izin)");
+        if (showFeedback) {
+          window.roleFeedbackMsg = `Tersimpan di browser lokal (Firestore belum dapat diakses: ${err?.message || "cek aturan/koneksi"}).`;
+          if (typeof window.updateRoleFeedback === "function") {
+            window.updateRoleFeedback();
+          }
+        }
       }
     }
 
-    window.syncStateWithFirestore = function (immediate = false) {
-      if (!stateDocRef || isApplyingRemoteState || !window.savedState) return;
-      const snapshotPayload = JSON.parse(JSON.stringify(window.savedState));
-      if (immediate) {
-        clearTimeout(syncDebounceTimer);
-        pushStateToFirestore(snapshotPayload);
+    const originalSaveAllData = window.saveAllData;
+    window.saveAllData = function wrappedSaveAllData(showMessage = true) {
+      if (typeof originalSaveAllData === "function") {
+        originalSaveAllData(false);
+      }
+      if (isApplyingRemoteSnapshot) return;
+
+      if (showMessage) {
+        if (firestoreSaveTimer) {
+          clearTimeout(firestoreSaveTimer);
+          firestoreSaveTimer = null;
+        }
+        pushCurrentStateToFirestore(true);
       } else {
-        clearTimeout(syncDebounceTimer);
-        syncDebounceTimer = setTimeout(() => {
-          pushStateToFirestore(snapshotPayload);
-        }, 300);
+        if (firestoreSaveTimer) clearTimeout(firestoreSaveTimer);
+        firestoreSaveTimer = setTimeout(() => {
+          pushCurrentStateToFirestore(false);
+        }, 250);
       }
     };
 
-    // Bungkus saveAllData agar setiap penyimpanan otomatis tersinkron ke Firestore collection /medcase_data
-    const originalSaveAllData = window.saveAllData;
-    if (typeof originalSaveAllData === "function") {
-      window.saveAllData = function (showMessage = true) {
-        const res = originalSaveAllData.call(this, showMessage);
-        if (!isApplyingRemoteState) {
-          if (!stateDocRef) {
-            if (showMessage) {
-              window.roleFeedbackMsg =
-                (window.roleFeedbackMsg || "") +
-                " (Tersimpan lokal; lengkapi firebaseConfig untuk sinkron ke Firestore /medcase_data)";
-              if (typeof window.updateRoleFeedback === "function") {
-                window.updateRoleFeedback();
-              }
-            }
-          } else {
-            window.syncStateWithFirestore(Boolean(showMessage));
-          }
-        }
-        return res;
-      };
-    }
-
-    async function initFirestoreConnection() {
-      if (isConfigPlaceholder()) {
-        setSyncBadge(
-          `🔥 Firestore (${FIRESTORE_COLLECTION}): Mode Lokal — Isi firebaseConfig di kode`,
-          "offline"
-        );
-        return;
-      }
-
+    (async () => {
       try {
-        setSyncBadge(`🔥 Firestore (${FIRESTORE_COLLECTION}): Menghubungkan...`, "");
-        const app = initializeApp(firebaseConfig);
-        db = getFirestore(app);
-        stateDocRef = doc(db, FIRESTORE_COLLECTION, FIRESTORE_DOC_ID);
-
+        setSyncBadge("", "🔥 Firestore (medcase_data/state): Memuat data...");
         const snap = await getDoc(stateDocRef);
         if (snap.exists()) {
-          mergeRemoteState(snap.data());
-          setSyncBadge(
-            `🔥 Firestore (${FIRESTORE_COLLECTION}): Terhubung & Dimuat`,
-            "synced"
-          );
-        } else if (window.savedState) {
-          await pushStateToFirestore(window.savedState);
+          applyCloudState(snap.data());
         } else {
-          setSyncBadge(
-            `🔥 Firestore (${FIRESTORE_COLLECTION}): Terhubung`,
-            "synced"
-          );
+          const initialClean = normalizeComparablePayload(window.savedState);
+          const hasLocalData =
+            Boolean(initialClean.selectedId) ||
+            Boolean(initialClean.tariffMultiplier) ||
+            Object.keys(initialClean.customTariffs).length > 0 ||
+            Object.keys(initialClean.codeOverrides).length > 0 ||
+            Object.keys(initialClean.formValues).length > 0;
+          if (hasLocalData) {
+            await pushCurrentStateToFirestore(false);
+          } else {
+            setSyncBadge("synced", "🔥 Firestore (medcase_data/state): Terhubung (Siap)");
+          }
         }
 
         onSnapshot(
           stateDocRef,
           (docSnap) => {
-            if (!docSnap.exists() || docSnap.metadata.hasPendingWrites) return;
-            mergeRemoteState(docSnap.data());
-            setSyncBadge(
-              `🔥 Firestore (${FIRESTORE_COLLECTION}): Real-time Aktif`,
-              "synced"
-            );
+            if (docSnap.exists()) {
+              applyCloudState(docSnap.data());
+            }
           },
           (err) => {
-            console.error("Listener Firestore error:", err);
-            setSyncBadge(
-              `🔥 Firestore (${FIRESTORE_COLLECTION}): Error listener (${err.code || "rules"})`,
-              "offline"
-            );
+            console.warn("Firestore onSnapshot error:", err);
+            setSyncBadge("offline", "🔥 Firestore (medcase_data/state): Mode Lokal");
           }
         );
       } catch (err) {
-        console.error("Inisialisasi Firestore gagal:", err);
-        setSyncBadge(
-          `🔥 Firestore (${FIRESTORE_COLLECTION}): Gagal terhubung`,
-          "offline"
-        );
+        console.warn("Firestore init error:", err);
+        setSyncBadge("offline", "🔥 Firestore (medcase_data/state): Mode Lokal");
       }
-    }
-
-    initFirestoreConnection();
+    })();
   </script>
 </body>
 </html>
